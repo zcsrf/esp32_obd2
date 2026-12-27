@@ -197,6 +197,12 @@ public:
   uint8_t pidBmwA(uint16_t pid);
   uint16_t pidBmwAB(uint16_t pid);
   uint32_t pidBmwABCD(uint16_t pid);
+
+  // Read two 2-byte PIDs with one request. Not every ECU supports this.
+  // Returns false, leaving raw1/raw2 untouched, unless the reply holds exactly
+  // two 2-byte values.
+  bool pidBmwAB2(uint16_t pid1, uint16_t pid2, uint16_t &raw1, uint16_t &raw2);
+
   uint32_t pidBmwRaw(uint16_t pid);
 
   String vinRead();

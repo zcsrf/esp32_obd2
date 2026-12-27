@@ -9,6 +9,24 @@
 #include <esp32_can.h>
 #include "esp32_obd2.h"
 
+// Discard replies that arrived after their request timed out. BMW replies don't
+// carry the PID, so a leftover one would be taken as the answer to the next request.
+static void discardStaleFrames()
+{
+  CAN_FRAME stale;
+  while (CAN0.read(stale) != 0)
+  {
+  }
+}
+
+// True if the ECU rejected the request (7F <mode> <code>).
+// Code 0x78 means "response pending", so the real reply is still coming.
+static bool isRejection(const CAN_FRAME &frame, uint8_t mode)
+{
+  return frame.length >= 4 && frame.data.uint8[0] == 0x03 && frame.data.uint8[1] == 0x7F &&
+         frame.data.uint8[2] == mode && frame.data.uint8[3] != 0x78;
+}
+
 OBD2Class::OBD2Class() : _responseTimeout(OBD2_DEFAULT_TIMEOUT),
                          _lastPidResponseMicros(0)
 {
@@ -70,7 +88,7 @@ float OBD2Class::pidRead(uint8_t pid)
 #define B value[1]
 #define C value[2]
 #define D value[3]
-  uint8_t value[4];
+  uint8_t value[4] = {};
 
   if (!pidRead(0x01, pid, &value, sizeof(value)))
   {
@@ -248,7 +266,7 @@ uint32_t OBD2Class::pidReadRaw(uint8_t pid)
 #define B value[1]
 #define C value[2]
 #define D value[3]
-  uint8_t value[4];
+  uint8_t value[4] = {};
 
   if (!pidRead(0x01, pid, &value, sizeof(value)))
   {
@@ -284,7 +302,7 @@ float OBD2Class::pidBmw(uint16_t pid)
 #define B value[1]
 #define C value[2]
 #define D value[3]
-  uint8_t value[4];
+  uint8_t value[4] = {};
   uint32_t pid_a = ((uint32_t)pid) | ((uint32_t)0x010 << 16);
   if (!pidBmwRead(0x2C, pid_a, &value, sizeof(value)))
   {
@@ -351,7 +369,7 @@ float OBD2Class::pidBmw(uint16_t pid)
 // Returns 0xFF on failure
 uint8_t OBD2Class::pidBmwA(uint16_t pid)
 {
-  uint8_t value[4];
+  uint8_t value[4] = {};
   uint32_t pid_a = ((uint32_t)pid) | ((uint32_t)0x010 << 16);
   if (!pidBmwRead(0x2C, pid_a, &value, sizeof(value)))
     return 0xFF;
@@ -362,9 +380,9 @@ uint8_t OBD2Class::pidBmwA(uint16_t pid)
 // Returns 0xFFFF on failure
 uint16_t OBD2Class::pidBmwAB(uint16_t pid)
 {
-  uint8_t value[4];
+  uint8_t value[4] = {};
   uint32_t pid_a = ((uint32_t)pid) | ((uint32_t)0x010 << 16);
-  if (!pidBmwRead(0x2C, pid_a, &value, sizeof(value)))
+  if (pidBmwRead(0x2C, pid_a, &value, sizeof(value)) < 2)
     return 0xFFFF;
   return ((uint16_t)value[0] << 8) | value[1];
 }
@@ -373,11 +391,66 @@ uint16_t OBD2Class::pidBmwAB(uint16_t pid)
 // Returns 0xFFFFFFFF on failure
 uint32_t OBD2Class::pidBmwABCD(uint16_t pid)
 {
-  uint8_t value[4];
+  uint8_t value[4] = {};
   uint32_t pid_a = ((uint32_t)pid) | ((uint32_t)0x010 << 16);
-  if (!pidBmwRead(0x2C, pid_a, &value, sizeof(value)))
+  if (pidBmwRead(0x2C, pid_a, &value, sizeof(value)) < 4)
     return 0xFFFFFFFF;
   return ((uint32_t)value[0] << 24) | ((uint32_t)value[1] << 16) | ((uint32_t)value[2] << 8) | (uint32_t)value[3];
+}
+
+// Request: 06 2C 10 <pid1 hi> <pid1 lo> <pid2 hi> <pid2 lo>
+// Reply:   06 6C 10 <value1 hi> <value1 lo> <value2 hi> <value2 lo>
+bool OBD2Class::pidBmwAB2(uint16_t pid1, uint16_t pid2, uint16_t &raw1, uint16_t &raw2)
+{
+  unsigned long elapsedMs = (micros() - _lastPidResponseMicros) / 1000UL;
+  if (elapsedMs < OBD2_MIN_REQUEST_GAP_MS)
+    vTaskDelay(pdMS_TO_TICKS(OBD2_MIN_REQUEST_GAP_MS - elapsedMs));
+  discardStaleFrames();
+
+  CAN_FRAME outgoing;
+  outgoing.id = 0x7df;
+  outgoing.length = 8;
+  outgoing.extended = 0;
+  outgoing.rtr = 0;
+  outgoing.data.uint8[0] = 0x06;
+  outgoing.data.uint8[1] = 0x2C;
+  outgoing.data.uint8[2] = 0x10;
+  outgoing.data.uint8[3] = (uint8_t)(pid1 >> 8);
+  outgoing.data.uint8[4] = (uint8_t)pid1;
+  outgoing.data.uint8[5] = (uint8_t)(pid2 >> 8);
+  outgoing.data.uint8[6] = (uint8_t)pid2;
+  outgoing.data.uint8[7] = 0x00;
+  if (!CAN0.sendFrame(outgoing))
+    return false;
+
+  CAN_FRAME incoming;
+  for (unsigned long start = millis(); (millis() - start) < _responseTimeout;)
+  {
+    if (CAN0.read(incoming) == 0)
+    {
+      vTaskDelay(pdMS_TO_TICKS(1));
+      continue;
+    }
+    if (incoming.length < 3)
+      continue;
+
+    const uint8_t *d = incoming.data.uint8;
+    bool answered = d[1] == 0x6C && d[2] == 0x10;
+    bool multiFrame = (d[0] & 0xF0) == 0x10 && d[2] == 0x6C;
+    if (!answered && !multiFrame && !isRejection(incoming, 0x2C))
+      continue;
+
+    _lastPidResponseMicros = micros();
+    // Any other length means a PID was ignored or isn't 2 bytes long
+    if (!answered || d[0] != 0x06 || incoming.length < 7)
+      return false;
+
+    raw1 = ((uint16_t)d[3] << 8) | d[4];
+    raw2 = ((uint16_t)d[5] << 8) | d[6];
+    return true;
+  }
+  _lastPidResponseMicros = micros();
+  return false;
 }
 
 uint32_t OBD2Class::pidBmwRaw(uint16_t pid)
@@ -386,7 +459,7 @@ uint32_t OBD2Class::pidBmwRaw(uint16_t pid)
 #define B value[1]
 #define C value[2]
 #define D value[3]
-  uint8_t value[4];
+  uint8_t value[4] = {};
 
   uint32_t pid_a = ((uint32_t)pid) | ((uint32_t)0x010 << 16);
   if (!pidBmwRead(0x2C, pid_a, &value, sizeof(value)))
@@ -430,6 +503,7 @@ int OBD2Class::pidBmwRead(uint8_t mode, uint32_t pid, void *data, int length, ui
   unsigned long elapsedMs = (micros() - _lastPidResponseMicros) / 1000UL;
   if (elapsedMs < OBD2_MIN_REQUEST_GAP_MS)
     vTaskDelay(pdMS_TO_TICKS(OBD2_MIN_REQUEST_GAP_MS - elapsedMs));
+  discardStaleFrames(); // after the gap, so late replies have had time to arrive
 
   CAN_FRAME outgoing;
   outgoing.id = 0x7df;
@@ -480,6 +554,10 @@ int OBD2Class::pidBmwRead(uint8_t mode, uint32_t pid, void *data, int length, ui
       }
 
       _lastPidResponseMicros = micros();
+
+      if (isRejection(incoming, mode))
+        return 0; // no point waiting for the timeout
+
       if (!splitResponse && incoming.data.uint8[1] == (mode | 0x40) && incoming.data.uint8[2] == (uint8_t)(pid >> 16))
       {
         int available = (int)incoming.length - 3;
@@ -555,6 +633,7 @@ int OBD2Class::pidBmwRead(uint8_t mode, uint32_t pid, void *data, int length, ui
       vTaskDelay(pdMS_TO_TICKS(1));
     }
   }
+  _lastPidResponseMicros = micros(); // timed out: apply the gap so a late reply can be discarded
   return 0;
 }
 
@@ -564,6 +643,7 @@ int OBD2Class::pidRead(uint8_t mode, uint8_t pid, void *data, int length)
   unsigned long elapsedMs = (micros() - _lastPidResponseMicros) / 1000UL;
   if (elapsedMs < OBD2_MIN_REQUEST_GAP_MS)
     vTaskDelay(pdMS_TO_TICKS(OBD2_MIN_REQUEST_GAP_MS - elapsedMs));
+  discardStaleFrames(); // after the gap, so late replies have had time to arrive
 
   CAN_FRAME outgoing;
   outgoing.id = 0x7df;
@@ -606,6 +686,9 @@ int OBD2Class::pidRead(uint8_t mode, uint8_t pid, void *data, int length)
       }
 
       _lastPidResponseMicros = micros();
+
+      if (isRejection(incoming, mode))
+        return 0; // no point waiting for the timeout
 
       if (!splitResponse && incoming.data.uint8[1] == (mode | 0x40) && incoming.data.uint8[2] == pid)
       {
@@ -669,6 +752,7 @@ int OBD2Class::pidRead(uint8_t mode, uint8_t pid, void *data, int length)
       vTaskDelay(pdMS_TO_TICKS(1)); // yield on single-core ESP32-C3
     }
   }
+  _lastPidResponseMicros = micros(); // timed out: apply the gap so a late reply can be discarded
   return 0;
 }
 
