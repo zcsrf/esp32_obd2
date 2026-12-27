@@ -4,6 +4,8 @@
 #include <math.h>
 #include <array>
 #include <cstring>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <esp32_can.h>
 #include "esp32_obd2.h"
 
@@ -423,18 +425,14 @@ int OBD2Class::pidBmwRead(uint8_t mode, uint32_t pid, void *data, int length, ui
   if (response_id)
     *response_id = 0;
 
-  // Sub-ms precision gap enforcement (avoids FreeRTOS tick overshoot)
-  unsigned long nowUs = micros();
-  unsigned long elapsedUs = nowUs - _lastPidResponseMicros;
-  unsigned long gapUs = (unsigned long)OBD2_MIN_REQUEST_GAP_MS * 1000UL;
-  if (elapsedUs < gapUs)
-  {
-    delayMicroseconds(gapUs - elapsedUs);
-  }
+  // Enforce minimum gap between requests — yield to FreeRTOS instead of busy-waiting.
+  // delayMicroseconds() is a hardware spin that blocks ALL tasks on single-core ESP32-C3.
+  unsigned long elapsedMs = (micros() - _lastPidResponseMicros) / 1000UL;
+  if (elapsedMs < OBD2_MIN_REQUEST_GAP_MS)
+    vTaskDelay(pdMS_TO_TICKS(OBD2_MIN_REQUEST_GAP_MS - elapsedMs));
 
   CAN_FRAME outgoing;
   outgoing.id = 0x7df;
-  // outgoing.id = 0x7df;
   outgoing.length = 8;
   outgoing.extended = 0;
   outgoing.rtr = 0;
@@ -510,19 +508,20 @@ int OBD2Class::pidBmwRead(uint8_t mode, uint32_t pid, void *data, int length, ui
         for (int pck = 0; read < length; pck++)
         {
           // wait a bit before asking for the next chunk; tuned smaller via macro
-          delay(OBD2_FLOWCTRL_CHUNK_DELAY_MS);
+          vTaskDelay(pdMS_TO_TICKS(OBD2_FLOWCTRL_CHUNK_DELAY_MS));
           // send the request for the next chunk
           outgoing.data.uint8[0] = 0x30;
           CAN0.sendFrame(outgoing);
           // wait for (proper) response with timeout
           bool frameReceived = false;
-          for (unsigned long flowTimeout = millis(); (millis() - flowTimeout) < OBD2_FLOWCTRL_RESPONSE_TIMEOUT_MS; delay(1))
+          for (unsigned long flowTimeout = millis(); (millis() - flowTimeout) < OBD2_FLOWCTRL_RESPONSE_TIMEOUT_MS;)
           {
             if (CAN0.read(incoming) != 0 && incoming.data.uint8[0] == (0x21 + pck))
             {
               frameReceived = true;
               break; // correct sequence number received
             }
+            vTaskDelay(pdMS_TO_TICKS(1)); // yield while waiting for flow-control frame
           }
           if (!frameReceived)
           {
@@ -548,20 +547,23 @@ int OBD2Class::pidBmwRead(uint8_t mode, uint32_t pid, void *data, int length, ui
         return read;
       }
     }
+    else
+    {
+      // No CAN frame yet — yield for 1 tick so lower-priority tasks (TaskBroadcast)
+      // can run on the single-core ESP32-C3. Without this the spin-wait blocks
+      // the entire CPU for up to _responseTimeout ms per PID call.
+      vTaskDelay(pdMS_TO_TICKS(1));
+    }
   }
   return 0;
 }
 
 int OBD2Class::pidRead(uint8_t mode, uint8_t pid, void *data, int length)
 {
-  // Sub-ms precision gap enforcement (avoids FreeRTOS tick overshoot)
-  unsigned long nowUs = micros();
-  unsigned long elapsedUs = nowUs - _lastPidResponseMicros;
-  unsigned long gapUs = (unsigned long)OBD2_MIN_REQUEST_GAP_MS * 1000UL;
-  if (elapsedUs < gapUs)
-  {
-    delayMicroseconds(gapUs - elapsedUs);
-  }
+  // Enforce minimum gap between requests — yield to FreeRTOS instead of busy-waiting.
+  unsigned long elapsedMs = (micros() - _lastPidResponseMicros) / 1000UL;
+  if (elapsedMs < OBD2_MIN_REQUEST_GAP_MS)
+    vTaskDelay(pdMS_TO_TICKS(OBD2_MIN_REQUEST_GAP_MS - elapsedMs));
 
   CAN_FRAME outgoing;
   outgoing.id = 0x7df;
@@ -631,19 +633,20 @@ int OBD2Class::pidRead(uint8_t mode, uint8_t pid, void *data, int length)
         // Loop through rest of multiple packets
         for (int pck = 0; read < length; pck++)
         {
-          delay(OBD2_FLOWCTRL_CHUNK_DELAY_MS);
+          vTaskDelay(pdMS_TO_TICKS(OBD2_FLOWCTRL_CHUNK_DELAY_MS));
           outgoing.data.uint8[0] = 0x30;
           CAN0.sendFrame(outgoing);
 
           // wait for (proper) response with timeout
           bool frameReceived = false;
-          for (unsigned long flowTimeout = millis(); (millis() - flowTimeout) < OBD2_FLOWCTRL_RESPONSE_TIMEOUT_MS; delay(1))
+          for (unsigned long flowTimeout = millis(); (millis() - flowTimeout) < OBD2_FLOWCTRL_RESPONSE_TIMEOUT_MS;)
           {
             if (CAN0.read(incoming) != 0 && incoming.data.uint8[0] == (0x21 + pck))
             {
               frameReceived = true;
               break; // correct sequence number received
             }
+            vTaskDelay(pdMS_TO_TICKS(1)); // yield while waiting for flow-control frame
           }
           if (!frameReceived)
           {
@@ -660,6 +663,10 @@ int OBD2Class::pidRead(uint8_t mode, uint8_t pid, void *data, int length)
         _lastPidResponseMicros = micros();
         return read;
       }
+    }
+    else
+    {
+      vTaskDelay(pdMS_TO_TICKS(1)); // yield on single-core ESP32-C3
     }
   }
   return 0;
