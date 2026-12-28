@@ -19,12 +19,65 @@ static void discardStaleFrames()
   }
 }
 
-// True if the ECU rejected the request (7F <mode> <code>).
-// Code 0x78 means "response pending", so the real reply is still coming.
-static bool isRejection(const CAN_FRAME &frame, uint8_t mode)
+// The ECU's own request ID, worked out from the ID it replied with.
+static uint32_t requestIdFor(const CAN_FRAME &reply)
 {
-  return frame.length >= 4 && frame.data.uint8[0] == 0x03 && frame.data.uint8[1] == 0x7F &&
-         frame.data.uint8[2] == mode && frame.data.uint8[3] != 0x78;
+  if (reply.extended) // 18DAF1xx -> 18DAxxF1
+    return (reply.id & 0xFFFF0000) | ((reply.id & 0xFF) << 8) | ((reply.id >> 8) & 0xFF);
+  return reply.id - 8; // 7E8 -> 7E0
+}
+
+// Receive the rest of a reply that is too long for one frame (ISO-TP).
+// `first` is its first frame, `length` the number of data bytes in the whole reply.
+// Bytes that don't fit in `data` are received but dropped. Returns false if a frame is missing.
+static bool receiveLongReply(const CAN_FRAME &first, int length, uint8_t *data, int size)
+{
+  int received = 0;
+  for (int i = 4; i < 8 && received < length; i++, received++)
+  {
+    if (received < size)
+      data[received] = first.data.uint8[i];
+  }
+
+  // Ask once for all remaining frames. Must go to the ECU itself, not to the broadcast ID.
+  CAN_FRAME flowControl;
+  flowControl.id = requestIdFor(first);
+  flowControl.length = 8;
+  flowControl.extended = first.extended;
+  flowControl.rtr = 0;
+  flowControl.data.uint64 = 0;
+  flowControl.data.uint8[0] = 0x30; // continue
+  flowControl.data.uint8[1] = 0;    // no further flow control needed
+  flowControl.data.uint8[2] = OBD2_FLOWCTRL_CHUNK_DELAY_MS;
+  if (!CAN0.sendFrame(flowControl))
+    return false;
+
+  uint8_t sequence = 1;
+  unsigned long lastFrame = millis();
+  while (received < length)
+  {
+    CAN_FRAME incoming;
+    if (CAN0.read(incoming) == 0)
+    {
+      if (millis() - lastFrame >= OBD2_FLOWCTRL_RESPONSE_TIMEOUT_MS)
+        return false;
+      vTaskDelay(pdMS_TO_TICKS(1));
+      continue;
+    }
+    if (incoming.id != first.id || (incoming.data.uint8[0] & 0xF0) != 0x20)
+      continue; // not part of this reply
+    if (incoming.data.uint8[0] != (0x20 | (sequence & 0x0F)))
+      return false; // a frame was lost
+
+    for (int i = 1; i < incoming.length && i < 8 && received < length; i++, received++)
+    {
+      if (received < size)
+        data[received] = incoming.data.uint8[i];
+    }
+    sequence++;
+    lastFrame = millis();
+  }
+  return true;
 }
 
 OBD2Class::OBD2Class() : _responseTimeout(OBD2_DEFAULT_TIMEOUT),
@@ -246,17 +299,16 @@ float OBD2Class::pidRead(uint8_t pid)
 
 String OBD2Class::vinRead()
 {
-  char vin[18];
+  // The first byte is the number of items, the text starts after it
+  char reply[1 + 17 + 1] = {};
 
-  memset(vin, 0x00, sizeof(vin));
-
-  if (!pidRead(0x09, 0x02, vin, 17))
+  if (!pidRead(0x09, 0x02, reply, sizeof(reply) - 1))
   {
     // failed
     return "";
   }
 
-  return vin;
+  return &reply[1];
 }
 
 uint32_t OBD2Class::pidReadRaw(uint8_t pid)
@@ -303,8 +355,8 @@ float OBD2Class::pidBmw(uint16_t pid)
 #define C value[2]
 #define D value[3]
   uint8_t value[4] = {};
-  uint32_t pid_a = ((uint32_t)pid) | ((uint32_t)0x010 << 16);
-  if (!pidBmwRead(0x2C, pid_a, &value, sizeof(value)))
+  int length = pidBmwRead(pid, value, sizeof(value));
+  if (!length)
   {
     return NAN;
   }
@@ -361,7 +413,8 @@ float OBD2Class::pidBmw(uint16_t pid)
     return (raw16 * 0.01f) - 100.0f;
   case DPF_REGEN_STATUS:
   default:
-    return (float)raw32;
+    // No known scale: return the number as sent, whatever its size
+    return (float)(raw32 >> (8 * (4 - length)));
   }
 }
 
@@ -370,30 +423,29 @@ float OBD2Class::pidBmw(uint16_t pid)
 uint8_t OBD2Class::pidBmwA(uint16_t pid)
 {
   uint8_t value[4] = {};
-  uint32_t pid_a = ((uint32_t)pid) | ((uint32_t)0x010 << 16);
-  if (!pidBmwRead(0x2C, pid_a, &value, sizeof(value)))
+  if (!pidBmwRead(pid, value, sizeof(value)))
     return 0xFF;
   return value[0];
 }
 
 // Returns Raw 16-bit value for PIDs that return 2 bytes (most of them)
+// A 1-byte value ends up in the high byte. Longer replies are ignored.
 // Returns 0xFFFF on failure
 uint16_t OBD2Class::pidBmwAB(uint16_t pid)
 {
-  uint8_t value[4] = {};
-  uint32_t pid_a = ((uint32_t)pid) | ((uint32_t)0x010 << 16);
-  if (pidBmwRead(0x2C, pid_a, &value, sizeof(value)) < 2)
+  uint8_t value[2] = {};
+  if (!pidBmwRead(pid, value, sizeof(value)))
     return 0xFFFF;
   return ((uint16_t)value[0] << 8) | value[1];
 }
 
 // Returns Raw 32-bit value for PIDs that return 4 bytes (DPF_REGEN_STATUS default case)
+// Shorter values fill the high bytes, the rest is 0.
 // Returns 0xFFFFFFFF on failure
 uint32_t OBD2Class::pidBmwABCD(uint16_t pid)
 {
   uint8_t value[4] = {};
-  uint32_t pid_a = ((uint32_t)pid) | ((uint32_t)0x010 << 16);
-  if (pidBmwRead(0x2C, pid_a, &value, sizeof(value)) < 4)
+  if (!pidBmwRead(pid, value, sizeof(value)))
     return 0xFFFFFFFF;
   return ((uint32_t)value[0] << 24) | ((uint32_t)value[1] << 16) | ((uint32_t)value[2] << 8) | (uint32_t)value[3];
 }
@@ -402,55 +454,15 @@ uint32_t OBD2Class::pidBmwABCD(uint16_t pid)
 // Reply:   06 6C 10 <value1 hi> <value1 lo> <value2 hi> <value2 lo>
 bool OBD2Class::pidBmwAB2(uint16_t pid1, uint16_t pid2, uint16_t &raw1, uint16_t &raw2)
 {
-  unsigned long elapsedMs = (micros() - _lastPidResponseMicros) / 1000UL;
-  if (elapsedMs < OBD2_MIN_REQUEST_GAP_MS)
-    vTaskDelay(pdMS_TO_TICKS(OBD2_MIN_REQUEST_GAP_MS - elapsedMs));
-  discardStaleFrames();
-
-  CAN_FRAME outgoing;
-  outgoing.id = 0x7df;
-  outgoing.length = 8;
-  outgoing.extended = 0;
-  outgoing.rtr = 0;
-  outgoing.data.uint8[0] = 0x06;
-  outgoing.data.uint8[1] = 0x2C;
-  outgoing.data.uint8[2] = 0x10;
-  outgoing.data.uint8[3] = (uint8_t)(pid1 >> 8);
-  outgoing.data.uint8[4] = (uint8_t)pid1;
-  outgoing.data.uint8[5] = (uint8_t)(pid2 >> 8);
-  outgoing.data.uint8[6] = (uint8_t)pid2;
-  outgoing.data.uint8[7] = 0x00;
-  if (!CAN0.sendFrame(outgoing))
+  const uint8_t request[] = {0x2C, 0x10, (uint8_t)(pid1 >> 8), (uint8_t)pid1, (uint8_t)(pid2 >> 8), (uint8_t)pid2};
+  uint8_t value[4];
+  // Any other length means a PID was ignored or isn't 2 bytes long
+  if (!sendRequest(request, sizeof(request), value, sizeof(value), 4, 4))
     return false;
 
-  CAN_FRAME incoming;
-  for (unsigned long start = millis(); (millis() - start) < _responseTimeout;)
-  {
-    if (CAN0.read(incoming) == 0)
-    {
-      vTaskDelay(pdMS_TO_TICKS(1));
-      continue;
-    }
-    if (incoming.length < 3)
-      continue;
-
-    const uint8_t *d = incoming.data.uint8;
-    bool answered = d[1] == 0x6C && d[2] == 0x10;
-    bool multiFrame = (d[0] & 0xF0) == 0x10 && d[2] == 0x6C;
-    if (!answered && !multiFrame && !isRejection(incoming, 0x2C))
-      continue;
-
-    _lastPidResponseMicros = micros();
-    // Any other length means a PID was ignored or isn't 2 bytes long
-    if (!answered || d[0] != 0x06 || incoming.length < 7)
-      return false;
-
-    raw1 = ((uint16_t)d[3] << 8) | d[4];
-    raw2 = ((uint16_t)d[5] << 8) | d[6];
-    return true;
-  }
-  _lastPidResponseMicros = micros();
-  return false;
+  raw1 = ((uint16_t)value[0] << 8) | value[1];
+  raw2 = ((uint16_t)value[2] << 8) | value[3];
+  return true;
 }
 
 uint32_t OBD2Class::pidBmwRaw(uint16_t pid)
@@ -461,8 +473,7 @@ uint32_t OBD2Class::pidBmwRaw(uint16_t pid)
 #define D value[3]
   uint8_t value[4] = {};
 
-  uint32_t pid_a = ((uint32_t)pid) | ((uint32_t)0x010 << 16);
-  if (!pidBmwRead(0x2C, pid_a, &value, sizeof(value)))
+  if (!pidBmwRead(pid, value, sizeof(value)))
   {
     return 0;
   }
@@ -474,17 +485,16 @@ uint32_t OBD2Class::pidBmwRaw(uint16_t pid)
 
 String OBD2Class::ecuNameRead()
 {
-  char ecuName[21];
+  // The first byte is the number of items, the text starts after it
+  char reply[1 + 20 + 1] = {};
 
-  memset(ecuName, 0x00, sizeof(ecuName));
-
-  if (!pidRead(0x09, 0x0a, ecuName, 20))
+  if (!pidRead(0x09, 0x0a, reply, sizeof(reply) - 1))
   {
     // failed
     return "";
   }
 
-  return ecuName;
+  return &reply[1];
 }
 
 void OBD2Class::setTimeout(unsigned long timeout)
@@ -492,12 +502,22 @@ void OBD2Class::setTimeout(unsigned long timeout)
   _responseTimeout = timeout;
 }
 
-int OBD2Class::pidBmwRead(uint8_t mode, uint32_t pid, void *data, int length, uint32_t *response_id)
+int OBD2Class::pidBmwRead(uint16_t pid, uint8_t *data, int size)
 {
-  // optional output parameter: clear at start
-  if (response_id)
-    *response_id = 0;
+  const uint8_t request[] = {0x2C, 0x10, (uint8_t)(pid >> 8), (uint8_t)pid};
+  // The reply doesn't say which PID it is for, so one that is too long must belong to another request
+  return sendRequest(request, sizeof(request), data, size, 1, size);
+}
 
+int OBD2Class::pidRead(uint8_t mode, uint8_t pid, void *data, int length)
+{
+  const uint8_t request[] = {mode, pid};
+  return sendRequest(request, sizeof(request), (uint8_t *)data, length, 1, OBD2_MAX_REPLY_LENGTH);
+}
+
+int OBD2Class::sendRequest(const uint8_t *request, uint8_t requestLength, uint8_t *data, int size,
+                           int minLength, int maxLength)
+{
   // Enforce minimum gap between requests — yield to FreeRTOS instead of busy-waiting.
   // delayMicroseconds() is a hardware spin that blocks ALL tasks on single-core ESP32-C3.
   unsigned long elapsedMs = (micros() - _lastPidResponseMicros) / 1000UL;
@@ -510,249 +530,89 @@ int OBD2Class::pidBmwRead(uint8_t mode, uint32_t pid, void *data, int length, ui
   outgoing.length = 8;
   outgoing.extended = 0;
   outgoing.rtr = 0;
-  outgoing.data.uint8[0] = 0x04; // length (mode + pids)
-  outgoing.data.uint8[1] = mode;
-  outgoing.data.uint8[2] = (uint8_t)(pid >> 16); // 0x10
-  outgoing.data.uint8[3] = (uint8_t)(pid >> 8);  // 0x01
-  outgoing.data.uint8[4] = (uint8_t)pid;         // 0x2C
-  outgoing.data.uint8[5] = 0x00;
-  outgoing.data.uint8[6] = 0x00;
-  outgoing.data.uint8[7] = 0x00;
+  outgoing.data.uint64 = 0;
+  outgoing.data.uint8[0] = requestLength;
+  memcpy(&outgoing.data.uint8[1], request, requestLength);
 
-  /*Serial.print("Frame to Send: ");
-  for (int i = 0; i < 8; i++)
+  int retries = 5;
+  while (!CAN0.sendFrame(outgoing))
   {
-    Serial.print(outgoing.data.uint8[i], HEX);
-    Serial.print(".");
-  }*/
-
-  // Attemp to send frame
-  for (int retries = 5; retries > 0; retries--)
-  {
-    if (CAN0.sendFrame(outgoing))
-    {
-      // send success
-      break;
-    }
-    else if (retries <= 1)
-    {
+    if (--retries == 0)
       return 0;
-    }
   }
 
-  bool splitResponse = (length > 5);
-
-  CAN_FRAME incoming;
-  for (unsigned long start = millis(); (millis() - start) < _responseTimeout;)
-  {
-    if (CAN0.read(incoming) != 0)
-    {
-      // Make sure frame has enough bytes for the headers we access
-      if (incoming.length < 3)
-      {
-        continue;
-      }
-
-      _lastPidResponseMicros = micros();
-
-      if (isRejection(incoming, mode))
-        return 0; // no point waiting for the timeout
-
-      if (!splitResponse && incoming.data.uint8[1] == (mode | 0x40) && incoming.data.uint8[2] == (uint8_t)(pid >> 16))
-      {
-        int available = (int)incoming.length - 3;
-        int toCopy = (length < available) ? length : available;
-        memcpy(data, &incoming.data.uint8[3], toCopy);
-        if (response_id)
-          *response_id = incoming.id;
-        return (toCopy == length) ? length : toCopy;
-      }
-
-      // Is multiple packets
-      if (incoming.data.uint8[0] == 0x10)
-      {
-        int read = 0;
-
-        // Get first packet
-        int available = (int)incoming.length - 2;
-        int toCopy = (available < 0) ? 0 : ((available < length) ? available : length);
-        if (toCopy > 0)
-        {
-          memcpy(data, &incoming.data.uint8[2], toCopy);
-          read += toCopy;
-        }
-
-        // Loop through rest of multiple packets
-        for (int pck = 0; read < length; pck++)
-        {
-          // wait a bit before asking for the next chunk; tuned smaller via macro
-          vTaskDelay(pdMS_TO_TICKS(OBD2_FLOWCTRL_CHUNK_DELAY_MS));
-          // send the request for the next chunk
-          outgoing.data.uint8[0] = 0x30;
-          CAN0.sendFrame(outgoing);
-          // wait for (proper) response with timeout
-          bool frameReceived = false;
-          for (unsigned long flowTimeout = millis(); (millis() - flowTimeout) < OBD2_FLOWCTRL_RESPONSE_TIMEOUT_MS;)
-          {
-            if (CAN0.read(incoming) != 0 && incoming.data.uint8[0] == (0x21 + pck))
-            {
-              frameReceived = true;
-              break; // correct sequence number received
-            }
-            vTaskDelay(pdMS_TO_TICKS(1)); // yield while waiting for flow-control frame
-          }
-          if (!frameReceived)
-          {
-            _lastPidResponseMicros = micros();
-            return read; // timeout waiting for next chunk
-          }
-
-          // Something received
-          for (uint8_t i = 0; i < 7 && read < length; i++)
-          {
-            ((uint8_t *)data)[read++] = incoming.data.uint8[i + 1];
-            /*for (int i = 0; i < 8; i++)
-            {
-              Serial.print(incoming.data.uint8[i], HEX);
-              Serial.print(".");
-            }*/
-          }
-        }
-
-        _lastPidResponseMicros = micros();
-        if (response_id)
-          *response_id = incoming.id;
-        return read;
-      }
-    }
-    else
-    {
-      // No CAN frame yet — yield for 1 tick so lower-priority tasks (TaskBroadcast)
-      // can run on the single-core ESP32-C3. Without this the spin-wait blocks
-      // the entire CPU for up to _responseTimeout ms per PID call.
-      vTaskDelay(pdMS_TO_TICKS(1));
-    }
-  }
-  _lastPidResponseMicros = micros(); // timed out: apply the gap so a late reply can be discarded
-  return 0;
+  int result = waitForReply(request, data, size, minLength, maxLength);
+  _lastPidResponseMicros = micros(); // also after a timeout: apply the gap so a late reply can be discarded
+  return result;
 }
 
-int OBD2Class::pidRead(uint8_t mode, uint8_t pid, void *data, int length)
+int OBD2Class::waitForReply(const uint8_t *request, uint8_t *data, int size, int minLength, int maxLength)
 {
-  // Enforce minimum gap between requests — yield to FreeRTOS instead of busy-waiting.
-  unsigned long elapsedMs = (micros() - _lastPidResponseMicros) / 1000UL;
-  if (elapsedMs < OBD2_MIN_REQUEST_GAP_MS)
-    vTaskDelay(pdMS_TO_TICKS(OBD2_MIN_REQUEST_GAP_MS - elapsedMs));
-  discardStaleFrames(); // after the gap, so late replies have had time to arrive
+  unsigned long start = millis();
+  unsigned long timeout = _responseTimeout;
 
-  CAN_FRAME outgoing;
-  outgoing.id = 0x7df;
-  outgoing.length = 8;
-  outgoing.extended = 0;
-  outgoing.rtr = 0;
-  outgoing.data.uint8[0] = 0x02;
-  outgoing.data.uint8[1] = mode;
-  outgoing.data.uint8[2] = pid;
-  outgoing.data.uint8[3] = 0x00;
-  outgoing.data.uint8[4] = 0x00;
-  outgoing.data.uint8[5] = 0x00;
-  outgoing.data.uint8[6] = 0x00;
-  outgoing.data.uint8[7] = 0x00;
-
-  for (int retries = 5; retries > 0; retries--)
+  while (millis() - start < timeout)
   {
-    if (CAN0.sendFrame(outgoing))
+    CAN_FRAME incoming;
+    if (CAN0.read(incoming) == 0)
     {
-      // send success
-      break;
+      // No CAN frame yet — yield for 1 tick so lower-priority tasks can run on the
+      // single-core ESP32-C3. Without this the wait blocks the entire CPU.
+      vTaskDelay(pdMS_TO_TICKS(1));
+      continue;
     }
-    else if (retries <= 1)
+
+    const uint8_t *d = incoming.data.uint8;
+
+    // Rejected: 03 7F <mode> <code>
+    if (incoming.length >= 4 && d[0] == 0x03 && d[1] == 0x7F && d[2] == request[0])
     {
-      return 0;
-    }
-  }
-
-  bool splitResponse = (length > 5);
-
-  CAN_FRAME incoming;
-  for (unsigned long start = millis(); (millis() - start) < _responseTimeout;)
-  {
-    if (CAN0.read(incoming) != 0)
-    {
-      // Make sure frame has enough bytes for the headers we access
-      if (incoming.length < 3)
-      {
-        continue;
-      }
-
-      _lastPidResponseMicros = micros();
-
-      if (isRejection(incoming, mode))
+      if (d[3] != 0x78)
         return 0; // no point waiting for the timeout
+      // 0x78 is "response pending": the real reply is still coming, so give it longer
+      if (timeout < OBD2_PENDING_TIMEOUT_MS)
+        timeout = OBD2_PENDING_TIMEOUT_MS;
+      continue;
+    }
 
-      if (!splitResponse && incoming.data.uint8[1] == (mode | 0x40) && incoming.data.uint8[2] == pid)
-      {
-        for (uint8_t i = 0; i < length; i++)
-        {
-          ((uint8_t *)data)[i] = incoming.data.uint8[i + 3];
-        }
-        return length;
-      }
+    // Reply: <length> <mode + 0x40> <second request byte> <data>
+    // A long one has a 2-byte length starting with 1, and continues in more frames.
+    bool isLong = (d[0] & 0xF0) == 0x10;
+    int headerStart = isLong ? 2 : 1;
+    if (incoming.length < headerStart + 2 || d[headerStart] != (request[0] | 0x40) || d[headerStart + 1] != request[1])
+      continue;
 
-      // Is multiple packets
-      if (incoming.data.uint8[0] == 0x10)
-      {
-        int read = 0;
-
-        // Get first packet
-        //////// Why only read three of the remaining six bytes in the first packet:
-        //////// int read = CAN.readBytes((uint8_t*)data, 3);
-        while (read < 3)
-        {
-          ((uint8_t *)data)[read] = incoming.data.uint8[read + 2];
-          read++;
-        }
-
-        // Loop through rest of multiple packets
-        for (int pck = 0; read < length; pck++)
-        {
-          vTaskDelay(pdMS_TO_TICKS(OBD2_FLOWCTRL_CHUNK_DELAY_MS));
-          outgoing.data.uint8[0] = 0x30;
-          CAN0.sendFrame(outgoing);
-
-          // wait for (proper) response with timeout
-          bool frameReceived = false;
-          for (unsigned long flowTimeout = millis(); (millis() - flowTimeout) < OBD2_FLOWCTRL_RESPONSE_TIMEOUT_MS;)
-          {
-            if (CAN0.read(incoming) != 0 && incoming.data.uint8[0] == (0x21 + pck))
-            {
-              frameReceived = true;
-              break; // correct sequence number received
-            }
-            vTaskDelay(pdMS_TO_TICKS(1)); // yield while waiting for flow-control frame
-          }
-          if (!frameReceived)
-          {
-            _lastPidResponseMicros = micros();
-            return read; // timeout waiting for next chunk
-          }
-          // Something received
-          for (uint8_t i = 0; i < 7 && read < length; i++)
-          {
-            ((uint8_t *)data)[read++] = incoming.data.uint8[i + 1];
-          }
-        }
-
-        _lastPidResponseMicros = micros();
-        return read;
-      }
+    int length; // data bytes, without padding
+    if (isLong)
+    {
+      if (incoming.length != 8)
+        continue;
+      length = (((d[0] & 0x0F) << 8) | d[1]) - 2;
     }
     else
     {
-      vTaskDelay(pdMS_TO_TICKS(1)); // yield on single-core ESP32-C3
+      if (d[0] > incoming.length - 1)
+        continue; // not a single frame, or cut short
+      length = d[0] - 2;
     }
+
+    // With the wrong length it answers some other request. Keep waiting for ours,
+    // but take in all of a long one so that the ECU isn't left waiting for us.
+    bool isOurs = length >= minLength && length <= maxLength;
+    if (isLong)
+    {
+      bool complete = receiveLongReply(incoming, length, data, isOurs ? size : 0);
+      if (isOurs && !complete)
+        return 0;
+    }
+    else if (isOurs)
+    {
+      memcpy(data, &d[3], length < size ? length : size);
+    }
+
+    if (isOurs)
+      return length < size ? length : size;
   }
-  _lastPidResponseMicros = micros(); // timed out: apply the gap so a late reply can be discarded
   return 0;
 }
 

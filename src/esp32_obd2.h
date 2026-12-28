@@ -18,20 +18,27 @@
 #define OBD2_MIN_REQUEST_GAP_MS 5
 #endif
 
-// delay inserted between consecutive flow‑control chunks when receiving
-// a multi‑frame response.  The stock code used 60 ms which is very
-// conservative; we can usually get away with 10–20 ms on Bosch/diesel
-// ECUs.  Keep this macro so it’s easy to tweak later.
+// pause we ask the ECU to leave between the frames of a multi-frame response
+// (0-127 ms).  Only long replies such as the VIN need more than one frame.
 #ifndef OBD2_FLOWCTRL_CHUNK_DELAY_MS
 #define OBD2_FLOWCTRL_CHUNK_DELAY_MS 5
 #endif
 
-// timeout waiting for the next flow-control frame during multi-frame reads.
-// Some ECUs respond slowly; 1000 ms is safe, but you can reduce it to 100 ms
+// timeout waiting for the next frame of a multi-frame response.
+// Some ECUs respond slowly; 1000 ms is safe, but you can reduce it to 100 ms
 // for faster operation if your ECU is responsive.
 #ifndef OBD2_FLOWCTRL_RESPONSE_TIMEOUT_MS
 #define OBD2_FLOWCTRL_RESPONSE_TIMEOUT_MS 100
 #endif
+
+// total time to wait for a reply once the ECU has said "response pending"
+// (7F <mode> 78). Replaces the normal timeout for that request only.
+#ifndef OBD2_PENDING_TIMEOUT_MS
+#define OBD2_PENDING_TIMEOUT_MS 500
+#endif
+
+// longest reply that ISO-TP allows
+#define OBD2_MAX_REPLY_LENGTH 4095
 
 enum
 {
@@ -215,11 +222,15 @@ public:
 private:
   int supportedPidsRead();
   int pidRead(uint8_t mode, uint8_t pid, void *data, int length);
-  // Read a BMW-specific PID. Returns number of bytes read (0 on failure).
-  // If `response_id` is provided it will be set to the CAN ID of the frame that
-  // supplied the data.  This parameter has a default of nullptr so existing
-  // callers need not be changed.
-  int pidBmwRead(uint8_t mode, uint32_t advanced_pid, void *data, int length, uint32_t *response_id = nullptr);
+  // Read one BMW-specific PID. Returns the number of data bytes (0 on failure).
+  int pidBmwRead(uint16_t pid, uint8_t *data, int size);
+
+  // Send a request (mode first) of up to 7 bytes and wait for its reply. Replies with fewer than
+  // minLength or more than maxLength data bytes are ignored. Copies at most `size` data
+  // bytes, without header and padding. Returns the number of bytes copied (0 on failure).
+  int sendRequest(const uint8_t *request, uint8_t requestLength, uint8_t *data, int size,
+                  int minLength, int maxLength);
+  int waitForReply(const uint8_t *request, uint8_t *data, int size, int minLength, int maxLength);
 
 private:
   unsigned long _responseTimeout;
