@@ -2,7 +2,6 @@
 // Licensed under the MIT license. See LICENSE file in the project root for full license information.
 
 #include <math.h>
-#include <array>
 #include <cstring>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -17,6 +16,32 @@ static void discardStaleFrames()
   while (CAN0.read(stale) != 0)
   {
   }
+}
+
+// Cancel requests that couldn't be sent, e.g. because no one on a sleeping bus acknowledged them.
+// Otherwise they go out when it wakes, and their replies are taken for those of newer requests.
+// Clearing the queue isn't enough: the hardware keeps retrying the frame it already holds.
+static void cancelUnsentRequests()
+{
+  twai_status_info_t status;
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
+  twai_handle_t bus = CAN0.bus_handle;
+  if (bus && twai_get_status_info_v2(bus, &status) == ESP_OK && status.msgs_to_tx > 0 && twai_stop_v2(bus) == ESP_OK)
+    twai_start_v2(bus);
+#else
+  if (twai_get_status_info(&status) == ESP_OK && status.msgs_to_tx > 0 && twai_stop() == ESP_OK)
+    twai_start();
+#endif
+}
+
+static uint16_t toUint16(const uint8_t *value)
+{
+  return ((uint16_t)value[0] << 8) | value[1];
+}
+
+static uint32_t toUint32(const uint8_t *value)
+{
+  return ((uint32_t)toUint16(value) << 16) | toUint16(value + 2);
 }
 
 // The ECU's own request ID, worked out from the ID it replied with.
@@ -136,11 +161,6 @@ bool OBD2Class::pidValueRaw(uint8_t pid)
 
 float OBD2Class::pidRead(uint8_t pid)
 {
-
-#define A value[0]
-#define B value[1]
-#define C value[2]
-#define D value[3]
   uint8_t value[4] = {};
 
   if (!pidRead(0x01, pid, &value, sizeof(value)))
@@ -149,8 +169,8 @@ float OBD2Class::pidRead(uint8_t pid)
   }
 
   // Precompute 16-bit and 32-bit values once
-  uint16_t raw16 = ((uint16_t)A << 8) | B;
-  uint32_t raw32 = ((uint32_t)A << 24) | ((uint32_t)B << 16) | ((uint32_t)C << 8) | D;
+  uint16_t raw16 = toUint16(value);
+  uint32_t raw32 = toUint32(value);
 
   switch (pid)
   {
@@ -188,7 +208,7 @@ float OBD2Class::pidRead(uint8_t pid)
   case ETHANOL_FUEL_PERCENTAGE:
   case RELATIVE_ACCELERATOR_PEDAL_POSITTION:
   case HYBRID_BATTERY_PACK_REMAINING_LIFE:
-    return (A / 2.55f);
+    return (value[0] / 2.55f);
 
   case COMMANDED_SECONDARY_AIR_STATUS:                    // raw
   case OBD_STANDARDS_THIS_VEHICLE_CONFORMS_TO:            // raw
@@ -197,7 +217,7 @@ float OBD2Class::pidRead(uint8_t pid)
   case AUXILIARY_INPUT_STATUS:                            // raw
   case FUEL_TYPE:                                         // raw
   case EMISSION_REQUIREMENT_TO_WHICH_VEHICLE_IS_DESIGNED: // raw
-    return (A);
+    return value[0];
 
   case OXYGEN_SENSOR_1_SHORT_TERM_FUEL_TRIM:
   case OXYGEN_SENSOR_2_SHORT_TERM_FUEL_TRIM:
@@ -207,35 +227,35 @@ float OBD2Class::pidRead(uint8_t pid)
   case OXYGEN_SENSOR_6_SHORT_TERM_FUEL_TRIM:
   case OXYGEN_SENSOR_7_SHORT_TERM_FUEL_TRIM:
   case OXYGEN_SENSOR_8_SHORT_TERM_FUEL_TRIM:
-    return ((B / 1.28f) - 100.0f);
+    return ((value[1] / 1.28f) - 100.0f);
 
   case ENGINE_COOLANT_TEMPERATURE:
   case AIR_INTAKE_TEMPERATURE:
   case AMBIENT_AIR_TEMPERATURE:
   case ENGINE_OIL_TEMPERATURE:
-    return (A - 40.0f);
+    return (value[0] - 40.0f);
 
   case SHORT_TERM_FUEL_TRIM_BANK_1:
   case LONG_TERM_FUEL_TRIM_BANK_1:
   case SHORT_TERM_FUEL_TRIM_BANK_2:
   case LONG_TERM_FUEL_TRIM_BANK_2:
   case EGR_ERROR:
-    return ((A / 1.28f) - 100.0f);
+    return ((value[0] / 1.28f) - 100.0f);
 
   case FUEL_PRESSURE:
-    return (A * 3.0f);
+    return (value[0] * 3.0f);
 
   case INTAKE_MANIFOLD_ABSOLUTE_PRESSURE:
   case VEHICLE_SPEED:
   case WARM_UPS_SINCE_CODES_CLEARED:
   case ABSOLULTE_BAROMETRIC_PRESSURE:
-    return (float)A;
+    return (float)value[0];
 
   case ENGINE_RPM:
     return (raw16 / 4.0f);
 
   case TIMING_ADVANCE:
-    return ((A / 2.0f) - 64.0f);
+    return ((value[0] / 2.0f) - 64.0f);
 
   case MAF_AIR_FLOW_RATE:
     return (raw16 / 100.0f);
@@ -313,11 +333,6 @@ String OBD2Class::vinRead()
 
 uint32_t OBD2Class::pidReadRaw(uint8_t pid)
 {
-
-#define A value[0]
-#define B value[1]
-#define C value[2]
-#define D value[3]
   uint8_t value[4] = {};
 
   if (!pidRead(0x01, pid, &value, sizeof(value)))
@@ -326,8 +341,8 @@ uint32_t OBD2Class::pidReadRaw(uint8_t pid)
   }
 
   // Precompute commonly used values
-  uint16_t raw16 = ((uint16_t)A << 8) | B;
-  uint32_t raw32 = ((uint32_t)A << 24) | ((uint32_t)B << 16) | ((uint32_t)C << 8) | D;
+  uint16_t raw16 = toUint16(value);
+  uint32_t raw32 = toUint32(value);
 
   switch (pid)
   {
@@ -338,7 +353,7 @@ uint32_t OBD2Class::pidReadRaw(uint8_t pid)
   case AUXILIARY_INPUT_STATUS:
   case FUEL_TYPE:
   case EMISSION_REQUIREMENT_TO_WHICH_VEHICLE_IS_DESIGNED:
-    return (uint32_t)A;
+    return (uint32_t)value[0];
 
   case FUEL_SYSTEM_STATUS:
     return raw16;
@@ -350,10 +365,6 @@ uint32_t OBD2Class::pidReadRaw(uint8_t pid)
 
 float OBD2Class::pidBmw(uint16_t pid)
 {
-#define A value[0]
-#define B value[1]
-#define C value[2]
-#define D value[3]
   uint8_t value[4] = {};
   int length = pidBmwRead(pid, value, sizeof(value));
   if (!length)
@@ -362,8 +373,8 @@ float OBD2Class::pidBmw(uint16_t pid)
   }
 
   // Precompute 16-bit and 32-bit values once
-  uint16_t raw16 = ((uint16_t)A << 8) | B;
-  uint32_t raw32 = ((uint32_t)A << 24) | ((uint32_t)B << 16) | ((uint32_t)C << 8) | D;
+  uint16_t raw16 = toUint16(value);
+  uint32_t raw32 = toUint32(value);
 
   switch (pid)
   {
@@ -376,7 +387,7 @@ float OBD2Class::pidBmw(uint16_t pid)
   case ENGINE_TORQUE_ALT:
     return (raw16 * 0.114443f) - 2500.0f;
   case THROTTLE_VALVE:
-    return A * 0.392157f;
+    return value[0] * 0.392157f;
   case INJECTION_VOLUME:
   case INJECTION_QUANTITY:
     return (raw16 * 0.003052f) - 100.0f;
@@ -436,7 +447,7 @@ uint16_t OBD2Class::pidBmwAB(uint16_t pid)
   uint8_t value[2] = {};
   if (!pidBmwRead(pid, value, sizeof(value)))
     return 0xFFFF;
-  return ((uint16_t)value[0] << 8) | value[1];
+  return toUint16(value);
 }
 
 // Returns Raw 32-bit value for PIDs that return 4 bytes (DPF_REGEN_STATUS default case)
@@ -447,7 +458,7 @@ uint32_t OBD2Class::pidBmwABCD(uint16_t pid)
   uint8_t value[4] = {};
   if (!pidBmwRead(pid, value, sizeof(value)))
     return 0xFFFFFFFF;
-  return ((uint32_t)value[0] << 24) | ((uint32_t)value[1] << 16) | ((uint32_t)value[2] << 8) | (uint32_t)value[3];
+  return toUint32(value);
 }
 
 // Request: 06 2C 10 <pid1 hi> <pid1 lo> <pid2 hi> <pid2 lo>
@@ -460,17 +471,13 @@ bool OBD2Class::pidBmwAB2(uint16_t pid1, uint16_t pid2, uint16_t &raw1, uint16_t
   if (!sendRequest(request, sizeof(request), value, sizeof(value), 4, 4))
     return false;
 
-  raw1 = ((uint16_t)value[0] << 8) | value[1];
-  raw2 = ((uint16_t)value[2] << 8) | value[3];
+  raw1 = toUint16(value);
+  raw2 = toUint16(value + 2);
   return true;
 }
 
 uint32_t OBD2Class::pidBmwRaw(uint16_t pid)
 {
-#define A value[0]
-#define B value[1]
-#define C value[2]
-#define D value[3]
   uint8_t value[4] = {};
 
   if (!pidBmwRead(pid, value, sizeof(value)))
@@ -478,9 +485,7 @@ uint32_t OBD2Class::pidBmwRaw(uint16_t pid)
     return 0;
   }
 
-  // Precompute 32-bit value
-  uint32_t raw32 = ((uint32_t)A << 24) | ((uint32_t)B << 16) | ((uint32_t)C << 8) | (uint32_t)D;
-  return raw32;
+  return toUint32(value);
 }
 
 String OBD2Class::ecuNameRead()
@@ -538,10 +543,15 @@ int OBD2Class::sendRequest(const uint8_t *request, uint8_t requestLength, uint8_
   while (!CAN0.sendFrame(outgoing))
   {
     if (--retries == 0)
+    {
+      cancelUnsentRequests(); // the queue is full
       return 0;
+    }
   }
 
   int result = waitForReply(request, data, size, minLength, maxLength);
+  if (result == 0)
+    cancelUnsentRequests();
   _lastPidResponseMicros = micros(); // also after a timeout: apply the gap so a late reply can be discarded
   return result;
 }

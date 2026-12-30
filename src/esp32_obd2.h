@@ -190,7 +190,6 @@ public:
   void end();
 
   bool pidValueRaw(uint8_t pid);
-  bool pidSupported(uint8_t pid);
 
   float pidRead(uint8_t pid);
   uint32_t pidReadRaw(uint8_t pid);
@@ -217,10 +216,7 @@ public:
 
   void setTimeout(unsigned long timeout);
 
-  int clearAllStoredDTC();
-
 private:
-  int supportedPidsRead();
   int pidRead(uint8_t mode, uint8_t pid, void *data, int length);
   // Read one BMW-specific PID. Returns the number of data bytes (0 on failure).
   int pidBmwRead(uint16_t pid, uint8_t *data, int size);
@@ -235,7 +231,6 @@ private:
 private:
   unsigned long _responseTimeout;
   unsigned long _lastPidResponseMicros;
-  uint32_t _supportedPids[32];
 };
 
 extern OBD2Class OBD2;
