@@ -3,14 +3,15 @@
 ## Include Library
 
 ```arduino
-#include <OBD2.h>
+#include <esp32_can.h>
+#include <esp32_obd2.h>
 ```
 
 ## Setup
 
 ### Begin
 
-Initialize the library, this read try to read all the supported PID's of the vehicle.
+Start the CAN bus at 500 kbit/s. Set the pins first with `CAN0.setCANPins(rx, tx)`.
 
 ```arduino
 OBD2.begin();
@@ -113,16 +114,9 @@ For more information see: https://en.wikipedia.org/wiki/OBD-II_PIDs
  * `ENGINE_FUEL_RATE`
  * `EMISSION_REQUIREMENT_TO_WHICH_VEHICLE_IS_DESIGNED`
 
-### Check if a PID is supported by the vehicle
+### Check which PIDs the vehicle supports
 
-```arduino
-bool pidSupported = OBD2.pidSupported(pid);
-```
-
- * `pid` - PID to check support for
-
-Returns `true` if the vehicle supports the `pid`, otherwise `false`.
-
+Read `PIDS_SUPPORT_01_20`, `PIDS_SUPPORT_21_40` or `PIDS_SUPPORT_41_60` with `OBD2.pidReadRaw(pid)`. Each of the 32 bits stands for one PID, highest bit first. See the `OBD2_01_SupportedPIDs` example.
 
 ### Check if the PID value is represented in raw form
 
@@ -135,28 +129,6 @@ bool pidValueRaw = OBD2.pidValueRaw(pid);
 Returns `true` if the library does NOT support converting the `pid` value, otherwise `false`.
 
 If raw format is used, use `OBD2.pidReadRaw(pid)` to read the raw value. Otherwise, `OBD2.pidRead(pid)` can be used to read a converted value as a `float`.
-
-### PID name
-
-Get the name of a PID.
-
-```arduino
-String name = OBD2.pidName(pid);
-```
- * `pid` - PID to get name of
-
-Returns the name of the PID as a string or `"Unknown"` if not known.
-
-### PID units
-
-Get the units of a PID.
-
-```arduino
-String units = OBD2.pidUnits(pid);
-```
- * `pid` - PID to get units of
-
-Returns the units of the PID as a string.
 
 ### PID value
 
@@ -176,11 +148,26 @@ The raw PID value is coverted to a float value based on the data format of the P
 Read the raw value of a PID.
 
 ```arduino
-unsigned long value = OBD2.pidRead(pid);
+uint32_t value = OBD2.pidReadRaw(pid);
 ```
  * `pid` - PID to get raw value of
 
-Returns the value of the PID as a `unsigned long`.
+Returns the value of the PID as a `uint32_t`, or `0` on error.
+
+### BMW values
+
+Read BMW-specific values (mode `2C 10`). The known PIDs are in `enum BMW` in `esp32_obd2.h`.
+
+| Function | Returns | On error |
+|---|---|---|
+| `float pidBmw(pid)` | Converted value, or the raw number if the PID has no known conversion | `NAN` |
+| `uint8_t pidBmwA(pid)` | First byte | `0xFF`, which can also be a valid value |
+| `uint16_t pidBmwAB(pid)` | 2-byte value. A 1-byte value is in the high byte | `0xFFFF` |
+| `uint32_t pidBmwABCD(pid)` | 4-byte value. Shorter values are in the high bytes | `0xFFFFFFFF` |
+| `uint32_t pidBmwRaw(pid)` | Same as `pidBmwABCD` | `0` |
+| `bool pidBmwAB2(pid1, pid2, raw1, raw2)` | Two 2-byte values from one request, in `raw1` and `raw2` | `false`, `raw1` and `raw2` are not changed |
+
+Not every ECU supports `pidBmwAB2`. BMW replies don't say which PID they are for, so a late reply can be taken as the answer to the next request, and the reads after it can then stay one reply behind. After an error, wait long enough for a late reply to arrive (for example 30 ms) before the next request. The library's own wait, `OBD2_MIN_REQUEST_GAP_MS`, is only 5 ms by default.
 
 ### VIN
 
@@ -210,4 +197,4 @@ Set the response timeout in milliseconds.
 OBD2.setTimeout(timeout);
 ```
 
- * `timeout` - new response in milliseconds. Defaults to 2000 if not set.
+ * `timeout` - new response timeout in milliseconds. Defaults to `OBD2_DEFAULT_TIMEOUT` (10) if not set.

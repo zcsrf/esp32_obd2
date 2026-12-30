@@ -62,8 +62,9 @@ void loop() {
 }
 
 void printPID(int pid) {
-  // print PID name
-  Serial.print(OBD2.pidName(pid));
+  // print PID number
+  Serial.print(F("0x"));
+  Serial.print(pid, HEX);
   Serial.print(F(" = "));
 
   // read the PID value
@@ -72,10 +73,7 @@ void printPID(int pid) {
   if (isnan(pidValue)) {
     Serial.print("error");
   } else {
-    // print value with units
     Serial.print(pidValue);
-    Serial.print(F(" "));
-    Serial.print(OBD2.pidUnits(pid));
   }
 
   Serial.println();

@@ -47,13 +47,9 @@ void loop() {
 }
 
 void processPid(int pid) {
-  if (!OBD2.pidSupported(pid)) {
-    // PID not supported, continue to next one ...
-    return;
-  }
-
-  // print PID name
-  Serial.print(OBD2.pidName(pid));
+  // print PID number
+  Serial.print(F("0x"));
+  Serial.print(pid, HEX);
   Serial.print(F(" = "));
 
   if (OBD2.pidValueRaw(pid)) {
@@ -67,13 +63,9 @@ void processPid(int pid) {
     float pidValue = OBD2.pidRead(pid);
 
     if (isnan(pidValue)) {
-      Serial.print("error");
+      Serial.print("error or not supported");
     } else {
-      // print value with units
-
       Serial.print(pidValue);
-      Serial.print(F(" "));
-      Serial.print(OBD2.pidUnits(pid));
     }
   }
 

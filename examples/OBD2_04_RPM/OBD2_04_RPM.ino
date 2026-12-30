@@ -20,10 +20,8 @@ void setup() {
 }
 
 void loop() {
-  Serial.print(OBD2.pidName(ENGINE_RPM));
-  Serial.print(" = ");
+  Serial.print("RPM = ");
   Serial.print(OBD2.pidRead(ENGINE_RPM));
-  Serial.print(OBD2.pidUnits(ENGINE_RPM));
   Serial.println();
   delay(1000);
 }
